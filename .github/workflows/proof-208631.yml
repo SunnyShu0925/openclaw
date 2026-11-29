@@ -1,0 +1,37 @@
+name: proof-208631
+on:
+  workflow_dispatch:
+  push:
+    branches: [evidence/208631]
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm tsgo:core && pnpm tsgo:test:src
+      - name: Lint changed files
+        run: node scripts/run-oxlint.mts src/infra/host-memory.ts src/logging/diagnostic-memory.ts src/infra/host-memory.test.ts src/logging/diagnostic-memory.test.ts
+      - name: Format check changed files
+        run: node scripts/run-format.mts --check src/infra/host-memory.ts src/logging/diagnostic-memory.ts src/infra/host-memory.test.ts src/logging/diagnostic-memory.test.ts
+      - name: CI-like shards (logging + infra)
+        run: |
+          node scripts/run-vitest.mjs run --config test/vitest/vitest.logging.config.ts
+          node scripts/run-vitest.mjs run --config test/vitest/vitest.infra.config.ts
+      - name: Runtime proof (docker cgroup v2, before/after)
+        run: bash proof/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proof-208631
+          path: proof/out/
