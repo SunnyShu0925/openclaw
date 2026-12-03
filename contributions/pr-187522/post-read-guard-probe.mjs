@@ -1,5 +1,6 @@
-// Post-read guard probe: bytes are already delivered (EOF included) when the
-// ambient cancellation lands, so only the guard before the mutation can stop it.
+// Post-read guard probe: the owner reads stdin while the ambient signal is still
+// live, the cancellation lands *after* the read settles, and the owner must not
+// return the bytes to the mutation boundary.
 const arm = process.argv[2];
 const fs = await import("node:fs");
 const out = (l) => fs.appendFileSync(process.env.PROBE_OUT, l + "\n");
@@ -10,11 +11,15 @@ const scope = new AsyncWorkScope();
 let reached = false;
 await scope.run(async () => {
   const stdin = new PassThrough();
-  stdin.end('console.log("payload already delivered, EOF included");\n');
-  queueMicrotask(() => {
+  const t0 = Date.now();
+  // Deliver the payload + EOF only after the read has been running a while, then
+  // cancel in the same tick: the bytes are in hand and the guard has not run yet.
+  setTimeout(() => {
+    stdin.end('console.log("payload delivered before the cancellation");\n');
+    out(`READ: payload + EOF delivered at ${Date.now() - t0}ms`);
     scope.beginClose(new DOMException("CLI stopping (SIGINT)", "AbortError"));
-    out("CANCEL: ambient signal aborted after the read produced its bytes");
-  });
+    out(`CANCEL: ambient signal aborted at ${Date.now() - t0}ms (same tick as EOF)`);
+  }, 300);
   try {
     const script = await readCronPayloadScript("-", { stdin });
     reached = true;
