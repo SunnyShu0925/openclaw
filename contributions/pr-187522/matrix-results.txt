@@ -1,0 +1,56 @@
+### ARM base = PR base 29dd574 (no signal support)
+reader|1|RESULT: STILL PENDING after 3000ms
+reader|2|RESULT: STILL PENDING after 3000ms
+reader|3|RESULT: STILL PENDING after 3000ms
+reader|4|RESULT: STILL PENDING after 3000ms
+reader|5|RESULT: STILL PENDING after 3000ms
+reader|6|RESULT: STILL PENDING after 3000ms
+reader|7|RESULT: STILL PENDING after 3000ms
+reader|8|RESULT: STILL PENDING after 3000ms
+reader|9|RESULT: STILL PENDING after 3000ms
+reader|10|RESULT: STILL PENDING after 3000ms
+reader|11|RESULT: STILL PENDING after 3000ms
+reader|12|RESULT: STILL PENDING after 3000ms
+reader|13|RESULT: STILL PENDING after 3000ms
+reader|14|RESULT: STILL PENDING after 3000ms
+reader|15|RESULT: STILL PENDING after 3000ms
+cli|INT|1|exit=143 timeToExit=5093ms
+cli|INT|2|exit=137 timeToExit=6123ms
+cli|INT|3|exit=137 timeToExit=6103ms
+cli|INT|4|exit=130 timeToExit=4077ms
+cli|INT|5|exit=143 timeToExit=5183ms
+cli|INT|6|exit=137 timeToExit=6182ms
+cli|TERM|1|exit=143 timeToExit=5204ms
+cli|TERM|2|exit=137 timeToExit=6118ms
+cli|TERM|3|exit=137 timeToExit=6081ms
+cli|TERM|4|exit=137 timeToExit=6103ms
+cli|TERM|5|exit=137 timeToExit=6102ms
+cli|TERM|6|exit=137 timeToExit=6091ms
+### ARM head = PR head 3af84c6 (signal support)
+reader|1|RESULT: Error: ambient cancellation after 110ms
+reader|2|RESULT: Error: ambient cancellation after 107ms
+reader|3|RESULT: Error: ambient cancellation after 109ms
+reader|4|RESULT: Error: ambient cancellation after 107ms
+reader|5|RESULT: Error: ambient cancellation after 108ms
+reader|6|RESULT: Error: ambient cancellation after 106ms
+reader|7|RESULT: Error: ambient cancellation after 107ms
+reader|8|RESULT: Error: ambient cancellation after 107ms
+reader|9|RESULT: Error: ambient cancellation after 111ms
+reader|10|RESULT: Error: ambient cancellation after 110ms
+reader|11|RESULT: Error: ambient cancellation after 108ms
+reader|12|RESULT: Error: ambient cancellation after 108ms
+reader|13|RESULT: Error: ambient cancellation after 108ms
+reader|14|RESULT: Error: ambient cancellation after 110ms
+reader|15|RESULT: Error: ambient cancellation after 106ms
+cli|INT|1|exit=130 timeToExit=4126ms
+cli|INT|2|exit=130 timeToExit=4114ms
+cli|INT|3|exit=130 timeToExit=4114ms
+cli|INT|4|exit=130 timeToExit=4125ms
+cli|INT|5|exit=130 timeToExit=4115ms
+cli|INT|6|exit=130 timeToExit=4114ms
+cli|TERM|1|exit=143 timeToExit=4117ms
+cli|TERM|2|exit=143 timeToExit=4116ms
+cli|TERM|3|exit=143 timeToExit=4114ms
+cli|TERM|4|exit=143 timeToExit=4114ms
+cli|TERM|5|exit=143 timeToExit=4116ms
+cli|TERM|6|exit=143 timeToExit=4133ms
