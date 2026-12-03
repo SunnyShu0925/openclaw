@@ -1,0 +1,18 @@
+PR #187522 proof traces, head 3af84c6 (latest main merged) vs base 29dd574, 2026-12-03
+
+A. Read-entry + signal + process-exit trace (real built CLI, FIFO stdin held
+   open, EOF withheld, SIGINT sent while the CLI is blocked in the read):
+   proof/trace-read-entry.sh <arm> INT
+   head: 6/6 runs -> "Command interrupted by SIGINT. Waiting for cleanup before exiting." EXIT 130
+   base: 6/6 runs -> same message, EXIT 137 (read never settles, cleanup force-killed)
+
+B. No-late-mutation, owner level (real readCronPayloadScript -> readCronInput ->
+   readByteStreamWithLimit -> signal.throwIfAborted, inside a real AsyncWorkScope):
+   proof/no-mutation-probe.mjs <arm>
+   head: SCOPE ambient signal present=true; RESULT owner rejected at 320ms AbortError;
+         LATE valid script written at 503ms; MUTATION none
+   base: SCOPE ambient signal present=true; RESULT never settles (no rejection);
+         LATE valid script written at 504ms; MUTATION none (read hangs)
+
+C. Reader level, held-open WHATWG stream + ambient abort (15 runs/arm):
+   base 15/15 never settle; head 15/15 settle in 106-111ms with AbortError.
