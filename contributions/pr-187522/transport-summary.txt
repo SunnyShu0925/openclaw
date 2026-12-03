@@ -1,0 +1,29 @@
+PR #187522 shipped-CLI transport trace against a real local Gateway
+(auth mode "none", loopback 127.0.0.1:18790, state dir isolated under /tmp).
+head 3af84c6 vs base 29dd574, 2026-12-03, 3 runs per arm.
+
+Harness: proof/transport-trace.sh <arm>
+  stdin is a FIFO held open by the harness, so the CLI blocks inside the stdin
+  read with EOF withheld; SIGINT is delivered to the CLI process; 0.3s later a
+  valid script plus EOF is written; the harness then waits for the CLI to exit
+  and queries the Gateway (cron list) for the job name.
+
+Normal-EOF control (both arms, same Gateway):
+  printf 'console.log("ok");\n' | openclaw cron add eofctl --agent main --script -
+    -> Gateway returned a job id; cron.add was requested and the job exists.
+
+Interrupted + late valid payload + EOF:
+  head 3af84c6: run1 exit=130 MUTATION none
+                run2 exit=130 MUTATION none
+                run3 exit=130 MUTATION none
+                stderr: "Command interrupted by SIGINT. Waiting for cleanup before exiting."
+  base 29dd574: run1 exit=137 MUTATION none
+                run2 exit=137 MUTATION none
+                run3 exit=137 MUTATION none
+                (read never settles; cleanup escalates to SIGKILL before the
+                 late payload could reach the mutation)
+
+Reading: on head the interrupted read releases promptly and the command exits
+gracefully (130); on base the same scenario is force-killed (137). Neither arm
+issues cron.add after the interrupt, because the CLI never returns to the
+mutation once cancellation is observed (head) or is killed first (base).
