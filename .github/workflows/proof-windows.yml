@@ -1,0 +1,420 @@
+# Temporary proof workflow for PR #214312 (issue #214294).
+# Proves on native Windows (windows-latest, interactive session) that upgrading
+# to the latest stable release while the replacement Scheduled Task gateway
+# holds startup SQLite maintenance succeeds with the fixed installer and fails
+# with the shipped (main) installer, plus two failure controls.
+name: proof-windows-214294
+
+on:
+  push:
+    branches: [proof/windows-214294]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASELINE_VERSION: "2026.11.13"
+  GATEWAY_PORT: "18877"
+  FILLER_CHUNKS: "256" # 256 x 8 MiB = 2 GiB of filler to lengthen the maintenance window
+
+jobs:
+  upgrade-matrix:
+    name: upgrade (${{ matrix.arm }} installer)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [fixed, old]
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Preflight (interactive session, toolchain, disk)
+        run: |
+          if (-not [Environment]::UserInteractive) {
+            throw "Runner session is not interactive; the Scheduled Task proof requires an interactive session."
+          }
+          node --version
+          npm --version
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Free, Used | Out-String | Write-Host
+
+      - name: Isolated environment (state, config, npm prefix, task profile)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP "oc-proof"
+          $dirs = @(
+            $root,
+            (Join-Path $root "state"),
+            (Join-Path $root "appdata"),
+            (Join-Path $root "localappdata"),
+            (Join-Path $root "tmp"),
+            (Join-Path $root "npm-global"),
+            (Join-Path $root "npm-cache"),
+            (Join-Path $root "evidence")
+          )
+          foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+          Set-Content -LiteralPath (Join-Path $root "openclaw.json") -Value "{}" -Encoding utf8
+          $emptyRc = Join-Path $root "empty.npmrc"
+          Set-Content -LiteralPath $emptyRc -Value "" -Encoding utf8
+          $pairs = [ordered]@{
+            OC_PROOF_ROOT             = $root
+            OPENCLAW_STATE_DIR        = (Join-Path $root "state")
+            OPENCLAW_CONFIG_PATH      = (Join-Path $root "openclaw.json")
+            OPENCLAW_PROFILE          = "proof214294"
+            APPDATA                   = (Join-Path $root "appdata")
+            LOCALAPPDATA              = (Join-Path $root "localappdata")
+            TEMP                      = (Join-Path $root "tmp")
+            TMP                       = (Join-Path $root "tmp")
+            TMPDIR                    = (Join-Path $root "tmp")
+            npm_config_prefix         = (Join-Path $root "npm-global")
+            npm_config_cache          = (Join-Path $root "npm-cache")
+            NPM_CONFIG_USERCONFIG     = $emptyRc
+            NPM_CONFIG_GLOBALCONFIG   = $emptyRc
+          }
+          foreach ($k in $pairs.Keys) {
+            "$k=$($pairs[$k])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          (Join-Path $root "npm-global") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "Isolated root: $root"
+
+      - name: Install baseline and register Scheduled Task gateway
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          npm install -g "openclaw@$env:BASELINE_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "baseline npm install failed" }
+          $version = (& openclaw --version | Out-String).Trim()
+          Write-Host "Baseline version: $version"
+          if ($version -notmatch [regex]::Escape($env:BASELINE_VERSION)) {
+            throw "expected baseline $env:BASELINE_VERSION, got: $version"
+          }
+          openclaw gateway install --port $env:GATEWAY_PORT --allow-unconfigured --json
+          if ($LASTEXITCODE -ne 0) { throw "gateway install failed" }
+          $db = Join-Path $env:OPENCLAW_STATE_DIR "state\openclaw.sqlite"
+          $deadline = (Get-Date).AddSeconds(240)
+          $ready = $false
+          while ((Get-Date) -lt $deadline) {
+            openclaw gateway status --json *> $null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $db)) { $ready = $true; break }
+            Start-Sleep -Seconds 3
+          }
+          if (-not $ready) { throw "baseline gateway did not reach a running state" }
+          Write-Host "Baseline gateway running; state db present."
+          openclaw gateway stop --force
+          if ($LASTEXITCODE -ne 0) { throw "gateway stop failed" }
+          Start-Sleep -Seconds 3
+
+      - name: Inflate state database (lengthen startup maintenance window)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          const { DatabaseSync } = require("node:sqlite");
+          const fs = require("node:fs");
+          const [dbPath, chunksRaw] = process.argv.slice(2);
+          const chunks = Number(chunksRaw);
+          const db = new DatabaseSync(dbPath);
+          db.exec("CREATE TABLE IF NOT EXISTS proof_filler (id INTEGER PRIMARY KEY, payload BLOB)");
+          const insert = db.prepare("INSERT INTO proof_filler (payload) VALUES (?)");
+          const chunk = Buffer.alloc(8 * 1024 * 1024, 0x61);
+          for (let i = 0; i < chunks; i++) insert.run(chunk);
+          db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          db.close();
+          console.log(JSON.stringify({ chunks, dbBytes: fs.statSync(dbPath).size }));
+          '@ | Set-Content -LiteralPath (Join-Path $env:OC_PROOF_ROOT "inflate.cjs") -Encoding utf8
+          $db = Join-Path $env:OPENCLAW_STATE_DIR "state\openclaw.sqlite"
+          node (Join-Path $env:OC_PROOF_ROOT "inflate.cjs") $db $env:FILLER_CHUNKS
+          if ($LASTEXITCODE -ne 0) { throw "inflate failed" }
+
+      - name: Stage installer under test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:OC_PROOF_ROOT "evidence"
+          if ($env:ARM -eq "fixed") {
+            $script = Join-Path $env:OC_PROOF_ROOT "install-under-test.ps1"
+            Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "scripts\install.ps1") -Destination $script
+            $content = Get-Content -LiteralPath $script -Raw
+            if ($content -notmatch "OPENCLAW_UPDATE_IN_PROGRESS") {
+              throw "fixed installer is missing the update-context marker"
+            }
+          } else {
+            $script = Join-Path $env:OC_PROOF_ROOT "install-under-test.ps1"
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/openclaw/openclaw/main/scripts/install.ps1" -OutFile $script
+            $content = Get-Content -LiteralPath $script -Raw
+            if ($content -match "OPENCLAW_UPDATE_IN_PROGRESS") {
+              throw "main install.ps1 already contains the fix; comparator is no longer the shipped installer"
+            }
+          }
+          $hash = (Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash
+          @{ arm = $env:ARM; installerSha256 = $hash } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence "installer.json") -Encoding utf8
+          Write-Host "Staged $($env:ARM) installer sha256=$hash"
+
+      - name: Run installer (upgrade to latest stable)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $evidence = Join-Path $env:OC_PROOF_ROOT "evidence"
+          $script = Join-Path $env:OC_PROOF_ROOT "install-under-test.ps1"
+          $startUtc = (Get-Date).ToUniversalTime().ToString("o")
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File $script -Tag latest -NoOnboard *>&1 |
+            Tee-Object -FilePath (Join-Path $evidence "installer-transcript.txt")
+          $code = $LASTEXITCODE
+          $sw.Stop()
+          $endUtc = (Get-Date).ToUniversalTime().ToString("o")
+          @{
+            arm            = $env:ARM
+            exitCode       = $code
+            startUtc       = $startUtc
+            endUtc         = $endUtc
+            durationSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence "arm-result.json") -Encoding utf8
+          Write-Host "Installer exit=$code duration=$([math]::Round($sw.Elapsed.TotalSeconds,1))s"
+          exit 0
+
+      - name: Collect evidence
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $evidence = Join-Path $env:OC_PROOF_ROOT "evidence"
+          if (-not (Test-Path -LiteralPath $evidence)) { New-Item -ItemType Directory -Force -Path $evidence | Out-Null }
+          (& openclaw --version | Out-String) | Set-Content -LiteralPath (Join-Path $evidence "version.txt") -Encoding utf8
+          openclaw gateway status --json *>&1 | Out-String | Set-Content -LiteralPath (Join-Path $evidence "gateway-status.json.txt") -Encoding utf8
+          try {
+            Get-ScheduledTask | Where-Object { $_.TaskName -like "*OpenClaw*" } | ForEach-Object {
+              $safe = $_.TaskName -replace "[^\w.-]", "_"
+              Export-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath |
+                Set-Content -LiteralPath (Join-Path $evidence "task-$safe.xml") -Encoding utf8
+              "TaskName=$($_.TaskName) State=$($_.State)" | Add-Content -LiteralPath (Join-Path $evidence "tasks.txt") -Encoding utf8
+            }
+          } catch { "scheduled task enumeration failed: $_" | Add-Content -LiteralPath (Join-Path $evidence "tasks.txt") }
+          $db = Join-Path $env:OPENCLAW_STATE_DIR "state\openclaw.sqlite"
+          if (Test-Path -LiteralPath $db) {
+            "dbBytes=$((Get-Item -LiteralPath $db).Length)" | Set-Content -LiteralPath (Join-Path $evidence "db-size.txt") -Encoding utf8
+          }
+          $logs = Join-Path $env:OPENCLAW_STATE_DIR "logs"
+          if (Test-Path -LiteralPath $logs) {
+            Copy-Item -LiteralPath $logs -Destination (Join-Path $evidence "state-logs") -Recurse -Force
+          }
+          Get-ChildItem -LiteralPath $env:OC_PROOF_ROOT -Filter "*.log" -ErrorAction SilentlyContinue |
+            Copy-Item -Destination $evidence -Force
+          exit 0
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-windows-${{ matrix.arm }}
+          path: ${{ runner.temp }}\oc-proof\evidence
+          if-no-files-found: warn
+
+      - name: Assert arm expectation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:OC_PROOF_ROOT "evidence"
+          $result = Get-Content -LiteralPath (Join-Path $evidence "arm-result.json") -Raw | ConvertFrom-Json
+          $transcript = Get-Content -LiteralPath (Join-Path $evidence "installer-transcript.txt") -Raw
+          $summary = "## proof-windows-214294 ($($env:ARM))`n`n- installer exit: $($result.exitCode)`n- duration: $($result.durationSeconds)s`n"
+          if ($env:ARM -eq "fixed") {
+            if ($result.exitCode -ne 0) { throw "fixed installer exited $($result.exitCode); expected 0" }
+            if ($transcript -notmatch "\[OK\] Migration complete") { throw "fixed installer transcript lacks '[OK] Migration complete'" }
+            $version = Get-Content -LiteralPath (Join-Path $evidence "version.txt") -Raw
+            if ($version -match [regex]::Escape($env:BASELINE_VERSION)) { throw "still on baseline after fixed upgrade: $version" }
+            $summary += "- post-upgrade version: $($version.Trim())`n- PASS: upgrade completed while the replacement gateway held startup maintenance`n"
+          } else {
+            if ($result.exitCode -eq 0) { throw "old installer unexpectedly succeeded; maintenance window may be too short (increase FILLER_CHUNKS)" }
+            if ($transcript -notmatch "maintenance") { throw "old installer failed but transcript does not mention maintenance" }
+            $summary += "- PASS: shipped installer failed on the startup maintenance hold (exit $($result.exitCode))`n"
+          }
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+  failure-controls:
+    name: failure controls (unrelated holder, real doctor failure)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Preflight and isolated environment
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not [Environment]::UserInteractive) { throw "Runner session is not interactive." }
+          node --version
+          npm --version
+          $root = Join-Path $env:RUNNER_TEMP "oc-proof-ctl"
+          foreach ($d in @($root, "$root\state", "$root\appdata", "$root\localappdata", "$root\tmp", "$root\npm-global", "$root\npm-cache", "$root\evidence")) {
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+          }
+          Set-Content -LiteralPath "$root\openclaw.json" -Value "{}" -Encoding utf8
+          Set-Content -LiteralPath "$root\empty.npmrc" -Value "" -Encoding utf8
+          $pairs = [ordered]@{
+            OC_PROOF_ROOT           = $root
+            OPENCLAW_STATE_DIR      = "$root\state"
+            OPENCLAW_CONFIG_PATH    = "$root\openclaw.json"
+            OPENCLAW_PROFILE        = "proof214294c"
+            APPDATA                 = "$root\appdata"
+            LOCALAPPDATA            = "$root\localappdata"
+            TEMP                    = "$root\tmp"
+            TMP                     = "$root\tmp"
+            TMPDIR                  = "$root\tmp"
+            npm_config_prefix       = "$root\npm-global"
+            npm_config_cache        = "$root\npm-cache"
+            NPM_CONFIG_USERCONFIG   = "$root\empty.npmrc"
+            NPM_CONFIG_GLOBALCONFIG = "$root\empty.npmrc"
+          }
+          foreach ($k in $pairs.Keys) { "$k=$($pairs[$k])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
+          "$root\npm-global" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Baseline install and initialize state database (no Scheduled Task)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          npm install -g "openclaw@$env:BASELINE_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "baseline npm install failed" }
+          $root = $env:OC_PROOF_ROOT
+          $p = Start-Process -FilePath "openclaw.cmd" -ArgumentList "gateway", "run", "--allow-unconfigured", "--port", $env:GATEWAY_PORT `
+            -RedirectStandardOutput "$root\baseline-gateway.out.log" -RedirectStandardError "$root\baseline-gateway.err.log" `
+            -PassThru -WindowStyle Hidden
+          $db = Join-Path $env:OPENCLAW_STATE_DIR "state\openclaw.sqlite"
+          $deadline = (Get-Date).AddSeconds(240)
+          $ready = $false
+          while ((Get-Date) -lt $deadline) {
+            if ((Test-Path -LiteralPath $db) -and (Test-NetConnection 127.0.0.1 -Port $env:GATEWAY_PORT -WarningAction SilentlyContinue).TcpTestSucceeded) {
+              $ready = $true; break
+            }
+            Start-Sleep -Seconds 3
+          }
+          if (-not $ready) {
+            Get-Content "$root\baseline-gateway.out.log", "$root\baseline-gateway.err.log" -ErrorAction SilentlyContinue | Write-Host
+            throw "baseline foreground gateway did not initialize the state database"
+          }
+          taskkill /PID $p.Id /T /F
+          Start-Sleep -Seconds 3
+          Write-Host "Baseline state database initialized; no Scheduled Task was ever registered."
+
+      - name: Inflate state database
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          const { DatabaseSync } = require("node:sqlite");
+          const fs = require("node:fs");
+          const [dbPath, chunksRaw] = process.argv.slice(2);
+          const chunks = Number(chunksRaw);
+          const db = new DatabaseSync(dbPath);
+          db.exec("CREATE TABLE IF NOT EXISTS proof_filler (id INTEGER PRIMARY KEY, payload BLOB)");
+          const insert = db.prepare("INSERT INTO proof_filler (payload) VALUES (?)");
+          const chunk = Buffer.alloc(8 * 1024 * 1024, 0x61);
+          for (let i = 0; i < chunks; i++) insert.run(chunk);
+          db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          db.close();
+          console.log(JSON.stringify({ chunks, dbBytes: fs.statSync(dbPath).size }));
+          '@ | Set-Content -LiteralPath (Join-Path $env:OC_PROOF_ROOT "inflate.cjs") -Encoding utf8
+          $db = Join-Path $env:OPENCLAW_STATE_DIR "state\openclaw.sqlite"
+          node (Join-Path $env:OC_PROOF_ROOT "inflate.cjs") $db $env:FILLER_CHUNKS
+          if ($LASTEXITCODE -ne 0) { throw "inflate failed" }
+
+      - name: Upgrade CLI to latest stable (database stays on baseline schema)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm install -g openclaw@latest
+          if ($LASTEXITCODE -ne 0) { throw "latest npm install failed" }
+          (& openclaw --version | Out-String) | Set-Content -LiteralPath (Join-Path $env:OC_PROOF_ROOT "evidence\latest-version.txt") -Encoding utf8
+
+      - name: Control A - unrelated foreground holder must still be refused fast
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $root = $env:OC_PROOF_ROOT
+          $evidence = Join-Path $root "evidence"
+          $holder = Start-Process -FilePath "openclaw.cmd" -ArgumentList "gateway", "run", "--allow-unconfigured", "--port", $env:GATEWAY_PORT `
+            -RedirectStandardOutput "$root\holder.out.log" -RedirectStandardError "$root\holder.err.log" `
+            -PassThru -WindowStyle Hidden
+          try {
+            # Wait until the foreground (non-service) gateway holds startup maintenance.
+            $deadline = (Get-Date).AddSeconds(180)
+            $held = $false
+            while ((Get-Date) -lt $deadline) {
+              $probe = (& openclaw doctor --non-interactive 2>&1 | Out-String)
+              if ($probe -match "maintenance") { $held = $true; break }
+              Start-Sleep -Seconds 2
+            }
+            if (-not $held) {
+              Get-Content "$root\holder.out.log", "$root\holder.err.log" -ErrorAction SilentlyContinue | Write-Host
+              throw "foreground holder never surfaced a maintenance hold (window too short?)"
+            }
+            $probe | Set-Content -LiteralPath (Join-Path $evidence "controlA-probe.txt") -Encoding utf8
+            $env:OPENCLAW_UPDATE_IN_PROGRESS = "1"
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            & openclaw doctor --fix --non-interactive *>&1 |
+              Tee-Object -FilePath (Join-Path $evidence "controlA-doctor.txt")
+            $code = $LASTEXITCODE
+            $sw.Stop()
+            Remove-Item Env:\OPENCLAW_UPDATE_IN_PROGRESS -ErrorAction SilentlyContinue
+            $elapsed = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+            @{ exitCode = $code; elapsedSeconds = $elapsed } | ConvertTo-Json |
+              Set-Content -LiteralPath (Join-Path $evidence "controlA-result.json") -Encoding utf8
+            if ($code -eq 0) { throw "Control A: doctor unexpectedly succeeded against an unrelated holder" }
+            if ($elapsed -ge 120) { throw "Control A: doctor waited $elapsed s for an unrelated holder; expected fast refusal" }
+            $out = Get-Content -LiteralPath (Join-Path $evidence "controlA-doctor.txt") -Raw
+            if ($out -notmatch "maintenance") { throw "Control A: refusal does not mention maintenance" }
+            "## Control A`n`n- unrelated foreground holder, no Scheduled Task`n- doctor --fix (update context) exit=$code after ${elapsed}s (fast refusal, no service wait)`n" |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          } finally {
+            taskkill /PID $holder.Id /T /F *> $null
+            Copy-Item "$root\holder.out.log", "$root\holder.err.log" -Destination $evidence -Force -ErrorAction SilentlyContinue
+          }
+          exit 0
+
+      - name: Control B - real doctor failure is still reported in update context
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $root = $env:OC_PROOF_ROOT
+          $evidence = Join-Path $root "evidence"
+          # Point the state dir at an existing FILE: state resolution must fail for real.
+          Set-Content -LiteralPath "$root\blocked-state" -Value "not a directory" -Encoding utf8
+          $previousStateDir = $env:OPENCLAW_STATE_DIR
+          $env:OPENCLAW_STATE_DIR = "$root\blocked-state"
+          $env:OPENCLAW_UPDATE_IN_PROGRESS = "1"
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          & openclaw doctor --fix --non-interactive *>&1 |
+            Tee-Object -FilePath (Join-Path $evidence "controlB-doctor.txt")
+          $code = $LASTEXITCODE
+          $sw.Stop()
+          Remove-Item Env:\OPENCLAW_UPDATE_IN_PROGRESS -ErrorAction SilentlyContinue
+          $env:OPENCLAW_STATE_DIR = $previousStateDir
+          $elapsed = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+          @{ exitCode = $code; elapsedSeconds = $elapsed } | ConvertTo-Json |
+            Set-Content -LiteralPath (Join-Path $evidence "controlB-result.json") -Encoding utf8
+          if ($code -eq 0) { throw "Control B: doctor unexpectedly succeeded with an invalid state dir" }
+          $out = Get-Content -LiteralPath (Join-Path $evidence "controlB-doctor.txt") -Raw
+          if ($out -match "Timed out checking the Gateway service during startup maintenance") {
+            throw "Control B: real failure was masked by a maintenance wait"
+          }
+          "## Control B`n`n- invalid state dir (existing file), update context set`n- doctor --fix exit=$code after ${elapsed}s; real error surfaced, not a maintenance wait`n" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          exit 0
+
+      - name: Upload control evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-windows-controls
+          path: ${{ runner.temp }}\oc-proof-ctl\evidence
+          if-no-files-found: warn
