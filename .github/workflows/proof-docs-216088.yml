@@ -1,0 +1,44 @@
+name: Proof docs audit-checks 216088
+
+on:
+  push:
+    branches: [proof/docs-216088-audit]
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+permissions:
+  contents: read
+
+jobs:
+  hosted-proof:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.15.0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24.22.1"
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile --prefer-offline --ignore-scripts
+      - name: Audit emitter tests (contracts behind the 8 new rows)
+        run: >
+          node_modules/.bin/vitest run
+          src/security/audit-gateway-exposure.test.ts
+          src/security/audit-summary.test.ts
+          src/security/audit-exec-surface.test.ts
+          src/security/audit-rosterless.test.ts
+      - name: Recount — all 8 checkIds present in reference table
+        run: |
+          grep -rhoE 'checkId: "[^"]+"' src/security --include="*.ts" | sed 's/checkId: "//;s/"//' | sort -u > /tmp/code.txt
+          grep -oE '^\| `[^`]+`' docs/gateway/security/audit-checks.md | sed 's/^| //;s/`//g' | sort -u > /tmp/doc.txt
+          missing="$(comm -23 /tmp/code.txt /tmp/doc.txt | grep -E '^(gateway\.trusted_proxy_device_auto_approve|gateway\.trusted_proxy_device_auto_approve_admin|gateway\.trusted_proxy_narrow_to_device_grant|sandbox\.github_identity_exposed|tools\.exec\.mcporter_registry_inspection_incomplete|mcp\.apps\.enabled|config\.agent_roster\.invalid_default_count|security\.trust_model\.group_scope_main)$' || true)"
+          if [ -n "$missing" ]; then echo "STILL MISSING:"; echo "$missing"; exit 1; fi
+          echo "All 8 checkIds now present in docs/gateway/security/audit-checks.md"
+      - name: Docs gates (format + content)
+        run: pnpm check:docs
