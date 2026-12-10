@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { note } from "../../packages/terminal-core/src/note.js";
 import { formatCliCommand } from "../cli/command-format.js";
 import { scanDoctorSessionEntriesTolerant } from "../config/sessions/session-accessor.js";
@@ -31,6 +32,7 @@ import {
   createLegacyStateMigrationStepReceipt,
   DoctorStateMigrationRefusalError,
 } from "../infra/state-migrations.messages.js";
+import { agentEngineInput } from "../state/openclaw-agent-db-engine.js";
 import { AgentDatabaseMaintenanceRequiredError } from "../state/openclaw-agent-db-maintenance-authority.js";
 import { OpenClawAgentDatabaseMediaMigrationRequiredError } from "../state/openclaw-agent-db-migration-required.js";
 import {
@@ -38,8 +40,13 @@ import {
   isOpenClawAgentDatabaseOpen,
 } from "../state/openclaw-agent-db.js";
 import { getOpenClawDatabaseMaintenanceScope } from "../state/openclaw-state-db-async-lifecycle.js";
+import { stateEngineInput } from "../state/openclaw-state-db-engine-input.js";
+import { resolveOpenClawStateSqlitePath } from "../state/openclaw-state-db.paths.js";
 import { runDoctorAgentDatabaseOperationAsync } from "./doctor-agent-database-operation.js";
-import { backupDoctorSqliteDatabases } from "./doctor-migration-backup.js";
+import {
+  backupDoctorMigrationDatabases,
+  backupDoctorSqliteDatabases,
+} from "./doctor-migration-backup.js";
 import type { DoctorSqliteMaintenanceAuthority } from "./doctor-sqlite-maintenance-lock.js";
 import {
   rewriteDoctorSessionEntries,
@@ -356,14 +363,26 @@ export async function repairLegacySessionEntryStates(params: {
         }
       };
       assertCurrent();
-      const backup = await backupDoctorSqliteDatabases({
-        env: params.env,
-        pendingDatabasePaths: plan.pending.map(({ target }) => target.sqlitePath),
-        databasePaths: (params.deferToMediaPreparation ? plan.inspectedTargets : plan.targets).map(
-          (target) => target.sqlitePath,
-        ),
-        authority: { assertCurrent },
-      });
+      const pendingDatabasePaths = plan.pending.map(({ target }) => target.sqlitePath);
+      const databasePaths = (
+        params.deferToMediaPreparation ? plan.inspectedTargets : plan.targets
+      ).map((target) => target.sqlitePath);
+      const usesPostgres =
+        agentEngineInput() !== undefined ||
+        (existsSync(resolveOpenClawStateSqlitePath(params.env)) &&
+          stateEngineInput() !== undefined);
+      const backup = usesPostgres
+        ? await backupDoctorMigrationDatabases({
+            env: params.env,
+            pendingDatabasePaths,
+            databasePaths,
+          })
+        : await backupDoctorSqliteDatabases({
+            env: params.env,
+            pendingDatabasePaths,
+            databasePaths,
+            authority: { assertCurrent },
+          });
       assertCurrent();
       note(backup.changes.map((change) => `- ${change}`).join("\n"), "Session SQLite backups");
       report.repaired = plan.apply(assertTargetCurrent);
