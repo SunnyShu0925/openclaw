@@ -152,14 +152,8 @@ async function rebaseStagingLinks(
   stagingPath: string,
   destination: string,
 ): Promise<void> {
-  for (const link of links) {
-    await fs.unlink(path.join(destination, path.relative(stagingPath, link.path)));
-    await fs.symlink(
-      path.join(destination, path.relative(stagingPath, link.recorded)),
-      path.join(destination, path.relative(stagingPath, link.path)),
-      link.type,
-    );
-  }
+  // PROOF CONTROL ARM
+  return;
 }
 
 async function readJson<T>(file: string): Promise<T | null> {
