@@ -57,6 +57,7 @@ import ai.openclaw.app.gatewayConnectionStatusForDisplay
 import ai.openclaw.app.i18n.NativeText
 import ai.openclaw.app.i18n.joinedNativeText
 import ai.openclaw.app.i18n.nativeString
+import ai.openclaw.app.i18n.nativeStringResource
 import ai.openclaw.app.i18n.nativeText
 import ai.openclaw.app.i18n.resolveNativeTextResource
 import ai.openclaw.app.i18n.verbatimText
@@ -231,7 +232,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -1567,7 +1567,7 @@ private fun ChatHeader(
   onOpenBranchSwitcher: () -> Unit,
 ) {
   var actionsMenuExpanded by remember(sessionOwner) { mutableStateOf(false) }
-  val newChatInWorktreeLabel = stringResource(R.string.new_chat_in_worktree)
+  val newChatInWorktreeLabel = nativeStringResource("New chat in agent workspace worktree")
   val statusLabel =
     when {
       sessionCreating -> nativeString("Loading")
