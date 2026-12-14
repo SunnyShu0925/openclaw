@@ -91,8 +91,9 @@ for arm in arms:
     time.sleep(2)
     capture(f"{case}-chat")
     tap("Chat actions")
-    time.sleep(1)
-    root = wait_for("Chat actions")
+    # The opened menu replaces the header control in the accessibility tree, so wait
+    # for a row instead of the control that opened it.
+    root = wait_for(expected_label)
     if find(root, expected_label) is None:
         raise RuntimeError(f"{case}: expected row {expected_label!r} missing")
     if find(root, other_label) is not None:
