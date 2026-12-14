@@ -1,0 +1,131 @@
+name: iOS Streaming Proof
+
+run-name: iOS streaming proof ${{ inputs.phase }} (${{ inputs.target_sha }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Exact lowercase 40-character commit SHA to capture
+        required: true
+        type: string
+      phase:
+        description: Comparison arm
+        required: true
+        type: choice
+        options:
+          - probe
+          - before
+          - after
+      harness_ref:
+        description: Ref holding the proof harness scripts (defaults to this workflow revision)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: macos-26
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      PROOF_DIR: ${{ runner.temp }}/ios-streaming-proof
+      DERIVED_DATA: ${{ runner.temp }}/ios-proof-derived-data
+    steps:
+      - name: Validate target SHA
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::target_sha must be an exact lowercase 40-character commit SHA"
+            exit 2
+          fi
+
+      - name: Checkout exact target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact target checkout
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          git status --short --branch
+
+      - name: Report host capabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROOF_DIR"
+          sudo xcode-select --switch "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          {
+            sw_vers
+            echo "--- xcodebuild ---"
+            xcodebuild -version
+            echo "--- iphonesimulator sdk ---"
+            xcrun --sdk iphonesimulator --show-sdk-version
+            echo "--- watchos sdk ---"
+            xcrun --sdk watchos --show-sdk-version || true
+            echo "--- watchsimulator sdk ---"
+            xcrun --sdk watchsimulator --show-sdk-version || true
+            echo "--- swift ---"
+            swift --version
+          } | tee "$PROOF_DIR/host.txt"
+          xcrun simctl list runtimes | tee "$PROOF_DIR/sim-runtimes.txt"
+          xcrun simctl list devices available | tee "$PROOF_DIR/sim-devices.txt"
+
+      - name: Setup Node environment
+        uses: ./.github/actions/setup-node-env
+        with:
+          cache-mode: off
+          install-bun: "false"
+          node-version: "24.22.1"
+
+      - name: Generate Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm ios:gen
+          test -d apps/ios/OpenClaw.xcodeproj
+          xcodebuild -project apps/ios/OpenClaw.xcodeproj -list | tee "$PROOF_DIR/xcodebuild-list.txt"
+
+      - name: Build app for the simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project apps/ios/OpenClaw.xcodeproj \
+            -scheme OpenClaw \
+            -configuration Debug \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$DERIVED_DATA" \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGN_STYLE=Manual \
+            PROVISIONING_PROFILE= \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            -showBuildTimingSummary \
+            build 2>&1 | tee "$PROOF_DIR/xcodebuild.log"
+          app="$DERIVED_DATA/Build/Products/Debug-iphonesimulator/OpenClaw.app"
+          test -d "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | tee "$PROOF_DIR/bundle-id.txt"
+
+      - name: Upload probe output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-streaming-proof-${{ inputs.phase }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/ios-streaming-proof
+          if-no-files-found: warn
+          retention-days: 7
