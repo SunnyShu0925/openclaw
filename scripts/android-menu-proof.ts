@@ -97,7 +97,9 @@ export async function main(argv = process.argv.slice(2)) {
   const abort = new AbortController();
   const instance = await createOpenClawTestInstance({
     name: "android-menu-proof",
-    cwd: chatCwd,
+    // The helper resolves its own entrypoint relative to this cwd, so it must be the
+    // repository root; the session's chat directory is passed to sessions.create.
+    cwd: repo,
     config: {
       gateway: { controlUi: { enabled: false } },
       cron: { enabled: false },
