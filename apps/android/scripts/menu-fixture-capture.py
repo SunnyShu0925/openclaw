@@ -78,8 +78,12 @@ def capture(name):
 for arm in arms:
     locale, font = arm.split(":")
     case = f"{locale}-{font}".replace(".", "_")
-    run("shell", "cmd", "locale", "set-app-locales", package,
-        "--user", "current", "--locales", locale, check=False)
+    applied = run("shell", "cmd", "locale", "set-app-locales", package,
+                  "--user", "0", "--locales", locale, check=False)
+    print(f"{case}: set-app-locales -> {(applied.stdout + applied.stderr).strip()}", flush=True)
+    readback = run("shell", "cmd", "locale", "get-app-locales", package,
+                   "--user", "0", check=False)
+    print(f"{case}: get-app-locales -> {(readback.stdout + readback.stderr).strip()}", flush=True)
     run("shell", "settings", "put", "system", "font_scale", font)
     time.sleep(2)
     run("shell", "am", "force-stop", package)
