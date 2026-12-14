@@ -433,6 +433,8 @@ internal object AndroidScreenshotFixture {
         id = "main",
         name = "Molty",
         emoji = "M",
+        // The worktree action renders only for a Git-backed agent workspace.
+        workspaceGit = true,
       ),
     )
 
