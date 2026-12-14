@@ -34,6 +34,11 @@ on:
         required: false
         default: "1.0"
         type: string
+      harness_ref:
+        description: Ref holding the proof harness scripts (defaults to this workflow revision)
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -77,10 +82,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           git status --short --branch
 
-      - name: Checkout proof harness from workflow revision
+      - name: Checkout proof harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ inputs.harness_ref || github.workflow_sha }}
           fetch-depth: 1
           persist-credentials: false
           sparse-checkout: |
@@ -90,9 +95,13 @@ jobs:
 
       - name: Install proof harness into candidate
         shell: bash
+        env:
+          HARNESS_REF: ${{ inputs.harness_ref }}
         run: |
           set -euo pipefail
-          test "$(git -C .proof-tooling rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+          if [[ -z "${HARNESS_REF:-}" ]]; then
+            test "$(git -C .proof-tooling rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+          fi
           cp .proof-tooling/scripts/android-menu-proof.ts scripts/android-menu-proof.ts
           cp .proof-tooling/apps/android/scripts/menu-proof-driver.py apps/android/scripts/menu-proof-driver.py
           cmp .proof-tooling/scripts/android-menu-proof.ts scripts/android-menu-proof.ts
