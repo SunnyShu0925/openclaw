@@ -1,0 +1,259 @@
+{
+  "label": "after",
+  "buildDir": "/home/code/github/contributions/pr-222781-evidence/build-after",
+  "buildInfo": {
+    "version": "2026.12.10",
+    "commit": "3437587e0965759c94233fc840965fc473745495",
+    "builtAt": "2026-12-15T01:51:49.797Z",
+    "release": false,
+    "commitAt": "2026-12-15T00:11:12.000Z",
+    "branch": null,
+    "dirty": true,
+    "buildId": "2026.12.10-3437587e0965-2026-12-15T01-51-49.797Z"
+  },
+  "results": [
+    {
+      "check": "after: built document served for the standalone route",
+      "ok": true,
+      "detail": {
+        "status": 200
+      }
+    },
+    {
+      "check": "after: short request shows the Request details label",
+      "ok": true,
+      "detail": [
+        "Request details"
+      ]
+    },
+    {
+      "check": "after: short request panel count",
+      "ok": true,
+      "detail": 1
+    },
+    {
+      "check": "after: short request renders the complete text",
+      "ok": true,
+      "detail": "Change the transcription provider for talk sessions.\n\nSetting: talk.transcriptio"
+    },
+    {
+      "check": "after: Allow once enabled when the complete request is present",
+      "ok": true
+    },
+    {
+      "check": "after: Deny enabled when the complete request is present",
+      "ok": true
+    },
+    {
+      "check": "after: no horizontal overflow at 1280 px",
+      "ok": true,
+      "detail": 1280
+    },
+    {
+      "check": "after: short request produced no page errors",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "check": "after: built document served for the standalone route",
+      "ok": true,
+      "detail": {
+        "status": 200
+      }
+    },
+    {
+      "check": "after: long request panel count",
+      "ok": true,
+      "detail": 1
+    },
+    {
+      "check": "after: long request keeps the whole text",
+      "ok": true,
+      "detail": 28
+    },
+    {
+      "check": "after: long request ends with END-OF-REQUEST",
+      "ok": true
+    },
+    {
+      "check": "after: long request panel scrolls to reveal the tail of the request",
+      "ok": true,
+      "detail": {
+        "scrolled": true,
+        "scrollTop": 303,
+        "scrollHeight": 631,
+        "clientHeight": 328,
+        "overflowY": "auto",
+        "panelVisible": true,
+        "actionsVisible": true,
+        "endsWithTail": true,
+        "tailText": "END-OF-REQUEST"
+      }
+    },
+    {
+      "check": "after: request tail ends with END-OF-REQUEST while the panel stays on screen",
+      "ok": true,
+      "detail": {
+        "scrolled": true,
+        "scrollTop": 303,
+        "scrollHeight": 631,
+        "clientHeight": 328,
+        "overflowY": "auto",
+        "panelVisible": true,
+        "actionsVisible": true,
+        "endsWithTail": true,
+        "tailText": "END-OF-REQUEST"
+      }
+    },
+    {
+      "check": "after: decision controls stay visible next to the request tail",
+      "ok": true,
+      "detail": {
+        "scrolled": true,
+        "scrollTop": 303,
+        "scrollHeight": 631,
+        "clientHeight": 328,
+        "overflowY": "auto",
+        "panelVisible": true,
+        "actionsVisible": true,
+        "endsWithTail": true,
+        "tailText": "END-OF-REQUEST"
+      }
+    },
+    {
+      "check": "after: panel count is unchanged after scrolling the request",
+      "ok": true,
+      "detail": 1
+    },
+    {
+      "check": "after: built document served for the standalone route",
+      "ok": true,
+      "detail": {
+        "status": 200
+      }
+    },
+    {
+      "check": "after: unavailable state shows the Summary label",
+      "ok": true,
+      "detail": [
+        "Summary"
+      ]
+    },
+    {
+      "check": "after: unavailable state renders one bounded summary panel",
+      "ok": true,
+      "detail": 1
+    },
+    {
+      "check": "after: unavailable state shows no complete-request panel",
+      "ok": true
+    },
+    {
+      "check": "after: unavailable state renders the alert callout",
+      "ok": true
+    },
+    {
+      "check": "after: Allow once disabled without the complete request",
+      "ok": true
+    },
+    {
+      "check": "after: Deny stays available without the complete request",
+      "ok": true
+    },
+    {
+      "check": "after: bounded summary text still readable",
+      "ok": true,
+      "detail": "Change the transcription provider and model routing for talk"
+    },
+    {
+      "check": "after: built document served for the standalone route",
+      "ok": true,
+      "detail": {
+        "status": 200
+      }
+    },
+    {
+      "check": "after: 400px first paint already shows a readable panel",
+      "ok": true,
+      "detail": {
+        "previewCount": 1,
+        "hadEvidence": true
+      }
+    },
+    {
+      "check": "after: 400px settles on the final panel layout",
+      "ok": true,
+      "detail": 1
+    },
+    {
+      "check": "after: 400px has no horizontal overflow",
+      "ok": true,
+      "detail": 400
+    },
+    {
+      "check": "after: 400px produced no page errors",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "check": "after: built document served for the standalone route",
+      "ok": true,
+      "detail": {
+        "status": 200
+      }
+    },
+    {
+      "check": "after: 820px first paint already shows a readable panel",
+      "ok": true,
+      "detail": {
+        "previewCount": 1,
+        "hadEvidence": true
+      }
+    },
+    {
+      "check": "after: 820px settles on the final panel layout",
+      "ok": true,
+      "detail": 1
+    },
+    {
+      "check": "after: 820px has no horizontal overflow",
+      "ok": true,
+      "detail": 820
+    },
+    {
+      "check": "after: 820px produced no page errors",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "check": "after: built document served for the standalone route",
+      "ok": true,
+      "detail": {
+        "status": 200
+      }
+    },
+    {
+      "check": "after: 1280px first paint already shows a readable panel",
+      "ok": true,
+      "detail": {
+        "previewCount": 1,
+        "hadEvidence": true
+      }
+    },
+    {
+      "check": "after: 1280px settles on the final panel layout",
+      "ok": true,
+      "detail": 1
+    },
+    {
+      "check": "after: 1280px has no horizontal overflow",
+      "ok": true,
+      "detail": 1280
+    },
+    {
+      "check": "after: 1280px produced no page errors",
+      "ok": true,
+      "detail": []
+    }
+  ]
+}
